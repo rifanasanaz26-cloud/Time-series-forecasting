@@ -1,0 +1,475 @@
+#Environment, imports, and utility functions
+#Core
+import os, math, json, warnings
+warnings.filterwarnings("ignore")
+
+import numpy as np
+import pandas as pd
+
+# Plotting
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# ML / DL
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import mean_squared_error, mean_absolute_error
+from sklearn.model_selection import ParameterGrid
+from xgboost import XGBRegressor
+
+import torch
+import torch.nn as nn
+from torch.utils.data import Dataset, DataLoader
+
+# Statsmodels (SARIMA)
+import statsmodels.api as sm
+from statsmodels.tsa.statespace.sarimax import SARIMAX
+
+# Metrics
+def rmse(y_true, y_pred):
+    return math.sqrt(mean_squared_error(y_true, y_pred))
+
+def mae(y_true, y_pred):
+    return mean_absolute_error(y_true, y_pred)
+
+def mape(y_true, y_pred):
+    eps = 1e-8
+    return np.mean(np.abs((y_true - y_pred) / (np.abs(y_true) + eps))) * 100
+
+def plot_series(df, cols, title="Series"):
+    df[cols].plot(figsize=(12,4), title=title)
+    plt.show()
+
+
+#Data acquisition and preprocessing (multivariate, seasonal, trending)
+
+# Generate synthetic multivariate time series with seasonality, trend, and correlated components
+np.random.seed(42)
+n = 5000
+t = np.arange(n)
+
+# Seasonal signals
+seasonal_1 = 10*np.sin(2*np.pi*t/24)  # daily cycle
+seasonal_2 = 7*np.sin(2*np.pi*t/168)  # weekly cycle
+
+# Trends
+trend = 0.005*t
+
+# Noise with correlation
+cov = np.array([[1.0, 0.7, 0.5],
+                [0.7, 1.0, 0.6],
+                [0.5, 0.6, 1.0]])
+L = np.linalg.cholesky(cov)
+noise = np.random.randn(n, 3) @ L
+
+# Base signals
+x1 = 50 + trend + seasonal_1 + noise[:,0]*2
+x2 = 30 + 0.8*trend + seasonal_2 + 0.5*seasonal_1 + noise[:,1]*1.5
+x3 = 40 + 1.2*trend + 0.3*seasonal_2 + noise[:,2]*1.8
+
+# Target is a weighted combination plus lag influence
+target = 0.5*x1 + 0.3*x2 + 0.2*x3 + 5*np.sin(2*np.pi*(t-6)/24)
+
+df = pd.DataFrame({
+    "x1": x1, "x2": x2, "x3": x3, "y": target
+}, index=pd.date_range("2018-01-01", periods=n, freq="H"))
+
+# Introduce missing values and impute
+mask = np.random.choice([False, True], size=n, p=[0.95, 0.05])
+df.loc[df.index[mask], "x2"] = np.nan
+df["x2"] = df["x2"].interpolate().bfill().ffill()
+
+# Standardize features (fit on train folds only later; for now, global preview)
+features = ["x1","x2","x3"]
+target_col = "y"
+
+plot_series(df, ["y"], "Target series (y)")
+plot_series(df, features, "Input features")
+
+#Sequence building utilities:
+class SeqDataset(Dataset):
+    def __init__(self, X, y, seq_len, horizon=1):
+        self.X = X
+        self.y = y
+        self.seq_len = seq_len
+        self.horizon = horizon
+
+    def __len__(self):
+        return len(self.X) - self.seq_len - self.horizon + 1
+
+    def __getitem__(self, idx):
+        x_seq = self.X[idx:idx+self.seq_len]
+        y_seq = self.y[idx+self.seq_len+self.horizon-1]  # predict point horizon ahead
+        return torch.from_numpy(x_seq).float(), torch.tensor(y_seq).float()
+
+
+#Time-series cross-validation (rolling origin / expanding window)
+def rolling_splits(n, train_init=3000, val_size=240, step=240, final_test=720):
+    # reserve last final_test for held-out comparison across models
+    splits = []
+    end_train_max = n - final_test - val_size
+    start = train_init
+    while start <= end_train_max:
+        train_end = start
+        val_start = train_end
+        val_end = val_start + val_size
+        splits.append((0, train_end, val_start, val_end))
+        start += step
+    test_range = (n - final_test, n)
+    return splits, test_range
+
+splits, test_range = rolling_splits(len(df))
+splits[:3], test_range
+
+
+#Deep learning models with attention
+#LSTM with additive attention
+class Attention(nn.Module):
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.W = nn.Linear(hidden_dim, hidden_dim)
+        self.v = nn.Linear(hidden_dim, 1, bias=False)
+
+    def forward(self, H):  # H: [batch, seq_len, hidden]
+        scores = self.v(torch.tanh(self.W(H)))  # [batch, seq_len, 1]
+        weights = torch.softmax(scores, dim=1)  # [batch, seq_len, 1]
+        context = (weights * H).sum(dim=1)      # [batch, hidden]
+        return context, weights
+
+class LSTMAttnModel(nn.Module):
+    def __init__(self, input_dim, hidden_dim=64, num_layers=2, dropout=0.2):
+        super().__init__()
+        self.lstm = nn.LSTM(input_dim, hidden_dim, num_layers=num_layers,
+                            batch_first=True, dropout=dropout)
+        self.attn = Attention(hidden_dim)
+        self.fc = nn.Linear(hidden_dim, 1)
+
+    def forward(self, x):  # x: [batch, seq_len, input_dim]
+        H, _ = self.lstm(x)               # [batch, seq_len, hidden]
+        ctx, weights = self.attn(H)       # ctx: [batch, hidden]
+        out = self.fc(ctx).squeeze(-1)    # [batch]
+        return out, weights
+
+#Training/evaluation loop:
+def train_dl(model, train_loader, val_loader, epochs=10, lr=1e-3, device="cpu"):
+    model.to(device)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    loss_fn = nn.MSELoss()
+    history = {"train":[], "val":[]}
+
+    for ep in range(epochs):
+        model.train()
+        tr_losses = []
+        for xb, yb in train_loader:
+            xb, yb = xb.to(device), yb.to(device)
+            pred, _ = model(xb)
+            loss = loss_fn(pred, yb)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            tr_losses.append(loss.item())
+
+        model.eval()
+        vl_losses = []
+        with torch.no_grad():
+            for xb, yb in val_loader:
+                xb, yb = xb.to(device), yb.to(device)
+                pred, _ = model(xb)
+                loss = loss_fn(pred, yb)
+                vl_losses.append(loss.item())
+        history["train"].append(np.mean(tr_losses))
+        history["val"].append(np.mean(vl_losses))
+    return history
+
+def predict_dl(model, loader, device="cpu", return_weights=False):
+    model.eval()
+    preds, weights_list, ys = [], [], []
+    with torch.no_grad():
+        for xb, yb in loader:
+            xb = xb.to(device)
+            pred, w = model(xb)
+            preds.extend(pred.cpu().numpy().tolist())
+            ys.extend(yb.numpy().tolist())
+            if return_weights:
+                weights_list.extend(w.cpu().numpy())
+    return np.array(preds), np.array(ys), (np.array(weights_list) if return_weights else None)
+
+
+#Transformer encoder for multivariate forecasting
+class TransformerModel(nn.Module):
+    def __init__(self, input_dim, d_model=64, nhead=4, num_layers=2, dim_feedforward=128, dropout=0.2):
+        super().__init__()
+        self.input_proj = nn.Linear(input_dim, d_model)
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=nhead,
+                                                   dim_feedforward=dim_feedforward, dropout=dropout,
+                                                   batch_first=True)
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.fc = nn.Linear(d_model, 1)
+
+    def forward(self, x):  # x: [batch, seq_len, input_dim]
+        z = self.input_proj(x)
+        h = self.encoder(z)              # [batch, seq_len, d_model]
+        # simple pooling over time
+        ctx = h.mean(dim=1)              # [batch, d_model]
+        out = self.fc(ctx).squeeze(-1)
+        return out
+
+
+
+#Data windows, scaling per fold, and loaders
+SEQ_LEN = 48
+HORIZON = 1
+BATCH = 128
+DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+def build_arrays(df, feature_cols, target_col):
+    X = df[feature_cols].values
+    y = df[target_col].values
+    return X, y
+
+X_all, y_all = build_arrays(df, features, target_col)
+
+def make_loaders(X, y, train_end, val_start, val_end):
+    # Fit scaler on train only
+    scaler = StandardScaler()
+    X_train = scaler.fit_transform(X[:train_end])
+    y_train = y[:train_end]
+
+    X_val = scaler.transform(X[val_start:val_end])
+    y_val = y[val_start:val_end]
+
+    train_ds = SeqDataset(X_train, y_train, SEQ_LEN, HORIZON)
+    val_ds   = SeqDataset(X_val,   y_val,   SEQ_LEN, HORIZON)
+
+    return DataLoader(train_ds, batch_size=BATCH, shuffle=True), \
+           DataLoader(val_ds, batch_size=BATCH, shuffle=False), scaler
+
+def make_test_loader(X, y, scaler, test_start, test_end):
+    X_test = scaler.transform(X[test_start:test_end])
+    y_test = y[test_start:test_end]
+    test_ds = SeqDataset(X_test, y_test, SEQ_LEN, HORIZON)
+    return DataLoader(test_ds, batch_size=BATCH, shuffle=False)
+
+
+#Hyperparameter tuning via rolling-origin cross-validation
+lstm_grid = {
+    "hidden_dim": [32, 64],
+    "num_layers": [1, 2],
+    "dropout": [0.1, 0.2],
+    "lr": [1e-3, 5e-4],
+    "epochs": [5]  # increase for final run if time permits
+}
+
+results_lstm = []
+for params in ParameterGrid(lstm_grid):
+    fold_rmses = []
+    for (tr0, tr1, v0, v1) in splits[:5]:  # use first 5 folds for tuning
+        train_loader, val_loader, scaler = make_loaders(X_all, y_all, tr1, v0, v1)
+        model = LSTMAttnModel(input_dim=len(features),
+                              hidden_dim=params["hidden_dim"],
+                              num_layers=params["num_layers"],
+                              dropout=params["dropout"])
+        train_dl(model, train_loader, val_loader, epochs=params["epochs"], lr=params["lr"], device=DEVICE)
+        preds, ys, _ = predict_dl(model, val_loader, device=DEVICE)
+        fold_rmses.append(rmse(ys, preds))
+    results_lstm.append({"params": params, "rmse": np.mean(fold_rmses)})
+
+best_lstm = min(results_lstm, key=lambda r: r["rmse"])
+best_lstm
+
+#Do the same for the Transformer:
+trans_grid = {
+    "d_model": [64, 128],
+    "nhead": [4, 8],
+    "num_layers": [2],
+    "dim_feedforward": [128, 256],
+    "dropout": [0.1, 0.2],
+    "lr": [1e-3],
+    "epochs": [5]
+}
+
+results_trans = []
+for params in ParameterGrid(trans_grid):
+    fold_rmses = []
+    for (tr0, tr1, v0, v1) in splits[:5]:
+        train_loader, val_loader, scaler = make_loaders(X_all, y_all, tr1, v0, v1)
+        model = TransformerModel(input_dim=len(features),
+                                 d_model=params["d_model"], nhead=params["nhead"],
+                                 num_layers=params["num_layers"], dim_feedforward=params["dim_feedforward"],
+                                 dropout=params["dropout"])
+        train_dl(model, train_loader, val_loader, epochs=params["epochs"], lr=params["lr"], device=DEVICE)
+        preds, ys, _ = predict_dl(model, val_loader, device=DEVICE)
+        fold_rmses.append(rmse(ys, preds))
+    results_trans.append({"params": params, "rmse": np.mean(fold_rmses)})
+
+best_trans = min(results_trans, key=lambda r: r["rmse"])
+best_trans
+
+#Baselines: SARIMA and XGBoost
+# XGBoost baseline: lag features
+def make_lag_features(df, target_col, lags=[1,2,3,6,12,24,48], exog_cols=features):
+    data = df.copy()
+    for L in lags:
+        data[f"{target_col}_lag{L}"] = data[target_col].shift(L)
+    data.dropna(inplace=True)
+    X = data[[*(f"{target_col}_lag{L}" for L in lags), *exog_cols]].values
+    y = data[target_col].values
+    return data.index, X, y
+
+idx_lag, X_lag, y_lag = make_lag_features(df, target_col)
+
+def rolling_xgb(idx, X, y, val_size=240, final_test=720):
+    # simple rolling for tuning
+    start = 3000
+    end_train_max = len(X) - final_test - val_size
+    dmetrics = []
+    while start <= end_train_max:
+        trX, trY = X[:start], y[:start]
+        vX, vY = X[start:start+val_size], y[start:start+val_size]
+        model = XGBRegressor(
+            n_estimators=300, max_depth=4, learning_rate=0.05,
+            subsample=0.8, colsample_bytree=0.8, reg_alpha=0.0, reg_lambda=1.0,
+            objective="reg:squarederror", n_jobs=4
+        )
+        model.fit(trX, trY, eval_set=[(vX, vY)], verbose=False)
+        pred = model.predict(vX)
+        dmetrics.append({"rmse": rmse(vY, pred), "mae": mae(vY, pred), "mape": mape(vY, pred)})
+        start += 240
+    return pd.DataFrame(dmetrics).mean().to_dict()
+
+xgb_cv_metrics = rolling_xgb(idx_lag, X_lag, y_lag)
+xgb_cv_metrics
+
+
+#SARIMA (single-series baseline):
+# Fit SARIMA on rolling folds (simplified seasonal params; adjust with autoarima if allowed)
+def rolling_sarima(y, order=(2,1,2), seasonal_order=(1,1,1,24), val_size=240, final_test=720):
+    start = 3000
+    end_train_max = len(y) - final_test - val_size
+    ms = []
+    while start <= end_train_max:
+        yt = y[:start]
+        yv = y[start:start+val_size]
+        model = SARIMAX(yt, order=order, seasonal_order=seasonal_order,
+                        enforce_stationarity=False, enforce_invertibility=False)
+        res = model.fit(disp=False)
+        pred = res.forecast(steps=len(yv))
+        ms.append({"rmse": rmse(yv, pred), "mae": mae(yv, pred), "mape": mape(yv, pred)})
+        start += 240
+    return pd.DataFrame(ms).mean().to_dict()
+
+sarima_cv_metrics = rolling_sarima(y_all)
+sarima_cv_metrics
+
+
+#Final training on full tuning folds and held-out test evaluation
+# Choose the better of LSTM-Attention vs Transformer based on CV RMSE
+dl_choice = "lstm" if best_lstm["rmse"] <= best_trans["rmse"] else "transformer"
+best_params = best_lstm["params"] if dl_choice == "lstm" else best_trans["params"]
+
+# Build train/val over all tuning folds, then test on final range
+train_loader, val_loader, scaler = make_loaders(X_all, y_all, splits[-1][1], splits[-1][2], splits[-1][3])
+
+if dl_choice == "lstm":
+    final_model = LSTMAttnModel(input_dim=len(features),
+                                hidden_dim=best_params["hidden_dim"],
+                                num_layers=best_params["num_layers"],
+                                dropout=best_params["dropout"])
+    train_dl(final_model, train_loader, val_loader, epochs=max(best_params["epochs"], 10),
+             lr=best_params["lr"], device=DEVICE)
+else:
+    final_model = TransformerModel(input_dim=len(features),
+                                   d_model=best_params["d_model"], nhead=best_params["nhead"],
+                                   num_layers=best_params["num_layers"], dim_feedforward=best_params["dim_feedforward"],
+                                   dropout=best_params["dropout"])
+    train_dl(final_model, train_loader, val_loader, epochs=max(best_params["epochs"], 10),
+             lr=best_params["lr"], device=DEVICE)
+
+# Test evaluation
+test_loader = make_test_loader(X_all, y_all, scaler, test_range[0], test_range[1])
+preds_test, ys_test, weights_test = predict_dl(final_model, test_loader, device=DEVICE, return_weights=(dl_choice=="lstm"))
+dl_metrics_test = {"rmse": rmse(ys_test, preds_test), "mae": mae(ys_test, preds_test), "mape": mape(ys_test, preds_test)}
+dl_choice, dl_metrics_test
+
+
+#Compute test metrics for XGBoost and SARIMA on the same held-out test:
+
+# Align test period for XGB (due to lag drop)
+test_start_idx = df.index.get_loc(df.index[test_range[0]])
+test_end_idx   = df.index.get_loc(df.index[test_range[1]-1])
+
+# Rebuild lag features to align
+idx_lag, X_lag, y_lag = make_lag_features(df, target_col)
+# Identify indices overlapping test
+lag_test_mask = (idx_lag >= df.index[test_range[0]]) & (idx_lag < df.index[test_range[1]])
+lag_train_mask = ~lag_test_mask
+
+xgb_model = XGBRegressor(
+    n_estimators=500, max_depth=4, learning_rate=0.05,
+    subsample=0.8, colsample_bytree=0.8, reg_alpha=0.0, reg_lambda=1.0,
+    objective="reg:squarederror", n_jobs=4
+)
+xgb_model.fit(X_lag[lag_train_mask], y_lag[lag_train_mask])
+xgb_pred_test = xgb_model.predict(X_lag[lag_test_mask])
+xgb_metrics_test = {"rmse": rmse(y_lag[lag_test_mask], xgb_pred_test),
+                    "mae": mae(y_lag[lag_test_mask], xgb_pred_test),
+                    "mape": mape(y_lag[lag_test_mask], xgb_pred_test)}
+xgb_metrics_test
+
+# SARIMA test
+sarima_model = SARIMAX(y_all[:test_range[0]], order=(2,1,2), seasonal_order=(1,1,1,24),
+                       enforce_stationarity=False, enforce_invertibility=False)
+sarima_res = sarima_model.fit(disp=False)
+sarima_pred_test = sarima_res.forecast(steps=test_range[1]-test_range[0])
+sarima_metrics_test = {"rmse": rmse(y_all[test_range[0]:test_range[1]], sarima_pred_test),
+                       "mae": mae(y_all[test_range[0]:test_range[1]], sarima_pred_test),
+                       "mape": mape(y_all[test_range[0]:test_range[1]], sarima_pred_test)}
+sarima_metrics_test
+
+
+#Attention weight interpretation (link to lags and features)
+if dl_choice == "lstm" and weights_test is not None:
+    # weights_test: [num_batches_total, seq_len, 1] but aggregated per batch
+    # Reconstruct per-sample weights from loader sizes
+    avg_weights = weights_test.mean(axis=0).squeeze()  # [seq_len]
+    plt.figure(figsize=(10,3))
+    plt.plot(np.arange(SEQ_LEN), avg_weights)
+    plt.title("Average attention over time steps (0=most recent past)")
+    plt.xlabel("Time step in input window")
+    plt.ylabel("Attention weight")
+    plt.show()
+
+    # Qualitative mapping of lags
+    lag_hours = np.arange(SEQ_LEN)[::-1]  # interpret as hours back
+    top_idxs = np.argsort(avg_weights)[-5:][::-1]
+    print("Top-5 influential lags (hours back):", lag_hours[top_idxs])
+
+    # Partial dependence: correlate attention with feature magnitudes in window (optional)
+
+
+
+#Consolidated metrics and plots for the report
+metrics_table = pd.DataFrame([
+    {"model":"DL-"+dl_choice.upper(), **dl_metrics_test},
+    {"model":"XGBoost", **xgb_metrics_test},
+    {"model":"SARIMA", **sarima_metrics_test}
+])
+metrics_table
+
+#Add plots:
+# Plot predictions vs ground truth (DL)
+plt.figure(figsize=(12,4))
+plt.plot(ys_test, label="Actual")
+plt.plot(preds_test, label=f"DL-{dl_choice.upper()} Pred")
+plt.title("Held-out test predictions vs actual")
+plt.legend(); plt.show()
+
+
+
+
+
+
+
+
+
+
+
